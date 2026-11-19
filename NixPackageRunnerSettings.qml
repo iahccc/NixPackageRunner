@@ -79,7 +79,7 @@ PluginSettings {
     ToggleSetting {
         settingKey: "allowUnfree"
         label: "Allow unfree packages"
-        description: value ? "Runs nix commands with NIXPKGS_ALLOW_UNFREE=1 and uses --impure where required." : "Only free packages can be launched."
+        description: "Sets NIXPKGS_ALLOW_UNFREE=1 and uses --impure for package and repository Flake runs."
         defaultValue: true
     }
 
@@ -93,7 +93,7 @@ PluginSettings {
     SelectionSetting {
         settingKey: "runSourceMode"
         label: "Run Source"
-        description: "Only package launch and copied nix shell commands use this source. Search still uses your local nixpkgs."
+        description: "Source for nixpkgs launches and copied nix shell commands. Search and repository Flakes are unaffected."
         defaultValue: "local_locked"
         options: [{
             label: "Local locked",
@@ -239,13 +239,13 @@ PluginSettings {
     }
 
     DankButton {
-        text: "Clear Recent Packages"
+        text: "Clear Recent Launches"
         iconName: "delete"
         backgroundColor: Theme.error
         textColor: Theme.surface
         onClicked: {
             root.saveState("recentPackages", []);
-            ToastService?.showInfo("Recent packages cleared");
+            ToastService?.showInfo("Recent launches cleared");
         }
     }
 

@@ -1,8 +1,8 @@
 {
   "id": "nixPackageRunner",
   "name": "Nix Package Runner",
-  "description": "Search nixpkgs packages and launch them with nix shell",
-  "version": "0.1.0",
+  "description": "Search nixpkgs and run packages or Git repository Flakes",
+  "version": "0.2.0",
   "author": "iahc",
   "icon": "package_2",
   "type": "launcher",

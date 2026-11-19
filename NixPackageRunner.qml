@@ -36,14 +36,23 @@ Item {
 
     function getItems(query) {
         const normalized = root.normalizeQuery(query);
-        const cacheKey = root.buildCacheKey(normalized);
-        const cached = root.getCachedResults(cacheKey);
+        const explicitRun = /^run(?:\s|$)/.test(normalized);
+        if (explicitRun || /^(?:github:|git\+https:)/.test(normalized)) {
+            root.cancelSearch();
+            const installable = explicitRun ? normalized.slice(3).trim() : normalized;
+            if (!root.isFlakeInstallable(installable))
+                return [root.makeInfoItem(installable ? "Invalid Flake reference" : "No Flake reference", "Expected one github:owner/repo or git+https://host/repo reference.", 1000)];
+            return [root.makeFlakeItem(installable, 0, "query")];
+        }
+
         if (!normalized)
             return root.buildIdleItems();
 
         if (normalized.length < minQueryLength)
             return [root.makeInfoItem("Keep typing", "Type at least " + minQueryLength + " characters to search nixpkgs.", 1000)];
 
+        const cacheKey = root.buildCacheKey(normalized);
+        const cached = root.getCachedResults(cacheKey);
         if (cached !== undefined)
             return root.buildResultItems(cached);
 
@@ -62,12 +71,12 @@ Item {
             return;
 
         if (parsed.type === "launch") {
-            root.launchPackage(parsed.payload, root.loadBoolSetting("runInTerminal", false));
+            root.launchItem(parsed.payload, root.loadBoolSetting("runInTerminal", false));
             return;
         }
 
         if (parsed.type === "launch-terminal") {
-            root.launchPackage(parsed.payload, true);
+            root.launchItem(parsed.payload, true);
             return;
         }
 
@@ -85,34 +94,51 @@ Item {
 
     function getContextMenuActions(item) {
         const parsed = root.parseAction(item);
-        if (!parsed || parsed.type === "noop")
+        if (!parsed || parsed.type !== "launch" || !root.recentKey(parsed.payload))
             return [];
 
-        if (parsed.type !== "launch")
-            return [];
-
-        return [{
+        const target = parsed.payload;
+        const actions = [{
             icon: "play_arrow",
             text: "Run",
             closeLauncher: true,
-            action: () => root.launchPackage(parsed.payload, false)
+            action: () => root.launchItem(target, false)
         }, {
             icon: "terminal",
             text: "Run in terminal",
             closeLauncher: true,
-            action: () => root.launchPackage(parsed.payload, true)
+            action: () => root.launchItem(target, true)
         }, {
             icon: "content_copy",
-            text: "Copy nix shell command",
-            action: () => root.copyCommandToClipboard(parsed.payload)
-        }, {
-            icon: "inventory_2",
-            text: "Copy attr path",
-            action: () => {
-                root.copyToClipboard(parsed.payload.attrPath);
-                root.showToast("Copied attr path", parsed.payload.attrPath);
-            }
+            text: target.kind === "flake" ? "Copy nix run command" : "Copy nix shell command",
+            action: () => root.copyCommandToClipboard(target)
         }];
+
+        if (target.kind !== "flake") {
+            actions.push({
+                icon: "inventory_2",
+                text: "Copy attr path",
+                action: () => {
+                    root.copyToClipboard(target.attrPath);
+                    root.showToast("Copied attr path", target.attrPath);
+                }
+            });
+        }
+        return actions;
+    }
+
+    function isFlakeInstallable(installable) {
+        if (typeof installable !== "string" || /[\s\x00-\x1f\x7f]/.test(installable))
+            return false;
+
+        const parts = installable.split("#");
+        if (parts.length > 2 || parts[1] === "" || parts[0].endsWith("?"))
+            return false;
+
+        // Check only the input shape; Nix resolves versions, queries and output names.
+        const base = parts[0].split("?", 1)[0];
+        return /^github:[^/]+\/[^/]+(?:\/[^/]+)*$/.test(base)
+            || /^git\+https:\/\/[^/@]+\/[^/]+(?:\/[^/]+)*\/?$/.test(base);
     }
 
     function scheduleSearch(query, cacheKey) {
@@ -122,15 +148,25 @@ Item {
         searchDebounce.restart();
     }
 
+    function cancelSearch() {
+        if (searchDebounce)
+            searchDebounce.stop();
+        pendingQuery = "";
+        pendingCacheKey = "";
+        activeCacheKey = "";
+        if (currentSearchProcess) {
+            const proc = currentSearchProcess;
+            currentSearchProcess = null;
+            currentSearchToken += 1;
+            proc.running = false;
+        }
+    }
+
     function startSearch(query, cacheKey) {
         if (!query || query.length < minQueryLength)
             return;
 
-        if (currentSearchProcess) {
-            currentSearchProcess.running = false;
-            currentSearchProcess = null;
-        }
-
+        root.cancelSearch();
         activeCacheKey = cacheKey;
         currentSearchToken += 1;
         currentSearchProcess = root.createSearchProcess(query, cacheKey, currentSearchToken);
@@ -377,14 +413,23 @@ Item {
     }
 
     function buildIdleItems() {
-        if (!recentPackages || recentPackages.length === 0) {
+        const items = [];
+        const recent = root.getRecentPackages();
+        for (let index = 0; index < recent.length && items.length < maxRecentItems; index += 1) {
+            const entry = recent[index];
+            if (!root.recentKey(entry))
+                continue;
+
+            items.push(entry.kind === "flake"
+                ? root.makeFlakeItem(entry.installable, items.length, "history")
+                : root.makePackageItem(entry, items.length, "history"));
+        }
+
+        if (items.length === 0) {
             return [root.makeInfoItem("Search nixpkgs", "Type your trigger and a package name, for example: " + trigger + " helix")];
         }
 
-        const items = [root.makeInfoItem("Recent packages", "Recently launched nixpkgs packages.")];
-        for (let index = 0; index < recentPackages.length; index += 1)
-            items.push(root.makePackageItem(recentPackages[index], index, "history"));
-        return items;
+        return [root.makeInfoItem("Recent launches", "Recently launched packages and Flakes.")].concat(items);
     }
 
     function buildLoadingItems(query) {
@@ -438,6 +483,18 @@ Item {
         };
     }
 
+    function makeFlakeItem(installable, index, source) {
+        return {
+            name: installable,
+            icon: source === "history" ? "material:history" : "material:play_arrow",
+            comment: source === "history" ? "Recent Flake" : "Run repository Flake",
+            action: "launch:" + JSON.stringify({kind: "flake", installable: installable}),
+            categories: ["Nix Packages"],
+            keywords: [installable],
+            _preScored: 1000 - index
+        };
+    }
+
     function makeInfoItem(name, comment, preScored) {
         return {
             name: name,
@@ -479,13 +536,18 @@ Item {
         }
     }
 
-    function launchPackage(pkg, useTerminal) {
-        if (!pkg || !pkg.attrPath)
+    function launchItem(target, useTerminal) {
+        if (!root.recentKey(target))
             return;
 
-        const args = [];
-        const allowUnfree = root.loadBoolSetting("allowUnfree", true);
-        const runFlakeRef = root.getRunFlakeRef();
+        const isFlake = target.kind === "flake";
+        const args = root.helperArgs(root.loadBoolSetting("allowUnfree", true));
+        if (isFlake) {
+            args.push(useTerminal ? "run-ref-wait" : "run-ref-logged", target.installable);
+        } else {
+            args.push(useTerminal ? "run-wait" : "run", root.getRunFlakeRef(), target.attrPath);
+        }
+
         if (useTerminal) {
             const terminal = root.loadStringSetting("terminal", "kitty").trim();
             const execFlag = root.loadStringSetting("execFlag", "-e").trim();
@@ -494,48 +556,42 @@ Item {
                 return;
             }
 
-            args.push(terminal);
-            args.push(execFlag);
-            args.push(root.helperScriptPath);
-            if (allowUnfree)
-                args.push("--allow-unfree");
-            args.push("run-wait");
-        } else {
-            args.push(root.helperScriptPath);
-            if (allowUnfree)
-                args.push("--allow-unfree");
-            args.push("run");
+            args.unshift(terminal, execFlag);
         }
 
-        args.push(runFlakeRef);
-        args.push(pkg.attrPath);
-        if (pkg.pname)
-            args.push(pkg.pname);
-
         Quickshell.execDetached(args);
-        root.rememberPackage(pkg);
-        if (useTerminal)
-            root.showToast("Opening in terminal", pkg.attrPath);
-        else
-            root.showToast("Launching with nix run", pkg.attrPath);
+        root.rememberRecent(target);
+        if (isFlake && !useTerminal) {
+            root.showToast("Preparing Flake", "Nix may download or build dependencies before the app opens.\n" + target.installable);
+        } else {
+            root.showToast(useTerminal ? "Opening in terminal" : "Launching with nix run", isFlake ? target.installable : target.attrPath);
+        }
     }
 
-    function rememberPackage(pkg) {
-        const updated = [];
-        updated.push({
-            attrPath: pkg.attrPath,
-            pname: pkg.pname || "",
-            version: pkg.version || "",
-            description: pkg.description || ""
-        });
+    function helperArgs(allowUnfree) {
+        return allowUnfree ? [root.helperScriptPath, "--allow-unfree"] : [root.helperScriptPath];
+    }
 
-        for (let index = 0; index < recentPackages.length; index += 1) {
-            const existing = recentPackages[index];
-            if (!existing || existing.attrPath === pkg.attrPath)
-                continue;
-            updated.push(existing);
-            if (updated.length >= maxRecentItems)
-                break;
+    function getRecentPackages() {
+        const recent = root.loadState("recentPackages", recentPackages);
+        return Array.isArray(recent) ? recent : [];
+    }
+
+    function recentKey(entry) {
+        if (entry?.kind === "flake")
+            return root.isFlakeInstallable(entry.installable) ? "flake:" + entry.installable : "";
+        return typeof entry?.attrPath === "string" && entry.attrPath ? "package:" + entry.attrPath : "";
+    }
+
+    function rememberRecent(target) {
+        const recent = root.getRecentPackages();
+        const key = root.recentKey(target);
+        const updated = [target];
+        for (let index = 0; index < recent.length && updated.length < maxRecentItems; index += 1) {
+            const existing = recent[index];
+            const existingKey = root.recentKey(existing);
+            if (existingKey && existingKey !== key)
+                updated.push(existing);
         }
 
         recentPackages = updated;
@@ -543,22 +599,25 @@ Item {
         root.requestRefresh();
     }
 
-    function copyCommandToClipboard(pkg) {
-        if (!pkg || !pkg.attrPath)
+    function copyCommandToClipboard(target) {
+        if (!root.recentKey(target))
             return;
 
-        const allowUnfree = root.loadBoolSetting("allowUnfree", true);
-        const runFlakeRef = root.getRunFlakeRef();
-        let command = root.shellQuote(root.helperScriptPath) + " ";
-        if (allowUnfree)
-            command += "--allow-unfree ";
-        command += "print " + root.shellQuote(runFlakeRef) + " " + root.shellQuote(pkg.attrPath) + " " + root.shellQuote(pkg.pname || "") + " | tr -d '\\n' | wl-copy";
-        Quickshell.execDetached(["sh", "-lc", command]);
-        root.showToast("Copied nix shell command", root.describeRunSource() + "#" + pkg.attrPath);
+        const isFlake = target.kind === "flake";
+        const args = root.helperArgs(root.loadBoolSetting("allowUnfree", true));
+        if (isFlake)
+            args.push("print-run-ref", target.installable);
+        else
+            args.push("print", root.getRunFlakeRef(), target.attrPath);
+
+        // Use positional arguments; never interpolate the reference into shell code.
+        const copy = ["sh", "-c", 'text=$("$@") && exec wl-copy -- "$text"', "nix-package-runner"];
+        Quickshell.execDetached(copy.concat(args));
+        root.showToast(isFlake ? "Copied nix run command" : "Copied nix shell command", isFlake ? target.installable : root.describeRunSource() + "#" + target.attrPath);
     }
 
     function copyToClipboard(text) {
-        Quickshell.execDetached(["sh", "-lc", "printf '%s' " + root.shellQuote(text) + " | wl-copy"]);
+        Quickshell.execDetached(["wl-copy", "--", text]);
     }
 
     function showToast(title, message) {
@@ -647,11 +706,6 @@ Item {
         score -= attr.split(".").length * 12;
         score -= attr.length;
         return score;
-    }
-
-    function shellQuote(value) {
-        const text = value === undefined || value === null ? "" : String(value);
-        return "'" + text.replace(/'/g, "'\"'\"'") + "'";
     }
 
     function toLocalPath(urlValue) {

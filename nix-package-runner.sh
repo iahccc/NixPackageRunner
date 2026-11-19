@@ -4,37 +4,40 @@ set -euo pipefail
 
 allow_unfree="${NIX_PACKAGE_RUNNER_ALLOW_UNFREE:-0}"
 local_locked_flake_ref="__LOCAL_LOCKED_NIXPKGS__"
+readonly -a nix_cli=(nix --extra-experimental-features 'nix-command flakes')
 
 run_nix_eval() {
     if [[ "${allow_unfree}" == "1" ]]; then
-        NIXPKGS_ALLOW_UNFREE=1 nix eval "$@"
+        NIXPKGS_ALLOW_UNFREE=1 "${nix_cli[@]}" eval "$@"
     else
-        nix eval "$@"
+        "${nix_cli[@]}" eval "$@"
     fi
 }
 
 run_nix_search() {
     if [[ "${allow_unfree}" == "1" ]]; then
-        NIXPKGS_ALLOW_UNFREE=1 nix search --quiet "$@"
+        NIXPKGS_ALLOW_UNFREE=1 exec "${nix_cli[@]}" search --quiet "$@"
     else
-        nix search --quiet "$@"
-    fi
-}
-
-run_nix_shell() {
-    if [[ "${allow_unfree}" == "1" ]]; then
-        NIXPKGS_ALLOW_UNFREE=1 nix shell --impure "$@"
-    else
-        nix shell "$@"
+        exec "${nix_cli[@]}" search --quiet "$@"
     fi
 }
 
 run_nix_run() {
+    local mode="$1"
+    shift
+
+    local -a args=("${nix_cli[@]}" run)
     if [[ "${allow_unfree}" == "1" ]]; then
-        NIXPKGS_ALLOW_UNFREE=1 nix run --impure "$@"
-    else
-        nix run "$@"
+        args=(env NIXPKGS_ALLOW_UNFREE=1 "${args[@]}" --impure)
     fi
+    args+=("$@")
+
+    case "${mode}" in
+        print-run-ref) print_shell_command "${args[@]}" ;;
+        run-wait|run-ref-wait) run_and_wait "${args[@]}" ;;
+        run-ref-logged) run_ref_logged "$1" "${args[@]}" ;;
+        run|run-ref) exec "${args[@]}" ;;
+    esac
 }
 
 resolve_local_locked_nixpkgs() {
@@ -118,6 +121,19 @@ resolve_main_program() {
     printf '%s\n' "${main_program}"
 }
 
+print_shell_command() {
+    local word separator=""
+    for word in "$@"; do
+        if [[ "${word}" =~ ^[a-zA-Z0-9_./:=+-]+$ ]]; then
+            printf '%s%s' "${separator}" "${word}"
+        else
+            printf "%s'%s'" "${separator}" "${word//\'/\'\\\'\'}"
+        fi
+        separator=" "
+    done
+    printf '\n'
+}
+
 build_command() {
     local flake_ref="${1:-}"
     local attr_path="${2:-}"
@@ -125,50 +141,101 @@ build_command() {
 
     resolved_flake_ref="$(resolve_flake_ref "${flake_ref}")"
     if [[ "${allow_unfree}" == "1" ]]; then
-        printf 'NIXPKGS_ALLOW_UNFREE=1 nix shell --impure %q\n' "${resolved_flake_ref}#${attr_path}"
+        print_shell_command NIXPKGS_ALLOW_UNFREE=1 "${nix_cli[@]}" shell --impure "${resolved_flake_ref}#${attr_path}"
     else
-        printf 'nix shell %q\n' "${resolved_flake_ref}#${attr_path}"
+        print_shell_command "${nix_cli[@]}" shell "${resolved_flake_ref}#${attr_path}"
     fi
 }
 
 search_packages() {
     local query="${1:-}"
-    local output=""
 
     if [[ -z "${query}" ]]; then
         printf '{}\n'
         return 0
     fi
 
-    output="$(run_nix_search nixpkgs "${query}" --json 2> >(sed '/^evaluation warning:/d' >&2))"
-    printf '%s\n' "${output}"
+    # Replace the helper so stopping the launcher process also stops Nix.
+    run_nix_search --json -- nixpkgs "${query}" 2> >(sed '/^evaluation warning:/d' >&2)
+}
+
+run_and_wait() {
+    local status=0
+
+    "$@" || status=$?
+    printf '\n[exit %s] Press Enter to close...' "${status}" >&2
+    IFS= read -r _ || true
+    return "${status}"
+}
+
+run_ref_logged() {
+    local installable="$1"
+    shift
+
+    local log_dir="${XDG_STATE_HOME:-${HOME}/.local/state}/nix-package-runner"
+    local log_file="${log_dir}/last-flake.log"
+    local status=0 log_temp details="${installable}"
+
+    if (umask 077; mkdir -p -- "${log_dir}") && log_temp=$(mktemp -- "${log_dir}/.flake.XXXXXX"); then
+        {
+            # Publish the open file atomically so simultaneous launches never mix output.
+            if ! mv -fT -- "${log_temp}" "${log_file}"; then
+                rm -f -- "${log_temp}"
+            fi
+            printf '$ '
+            print_shell_command "$@"
+            "$@" || status=$?
+            printf '\n[exit %s]\n' "${status}"
+            if [[ "${log_file}" -ef /dev/fd/1 ]]; then
+                details+=$'\n'"${log_file}"
+            fi
+        } >"${log_temp}" 2>&1
+    else
+        "$@" || status=$?
+    fi
+
+    if ((status != 0)) && command -v notify-send >/dev/null 2>&1; then
+        details=${details//&/\&amp;}
+        details=${details//</\&lt;}
+        details=${details//>/\&gt;}
+        notify-send --app-name='Nix Package Runner' -- \
+            "Flake exited with status ${status}" "${details}" || true
+    fi
+    return "${status}"
 }
 
 run_package() {
-    local flake_ref="${1:-}"
-    local attr_path="${2:-}"
+    local mode="$1"
+    local flake_ref="${2:-}"
+    local attr_path="${3:-}"
     local resolved_flake_ref
 
     resolved_flake_ref="$(resolve_flake_ref "${flake_ref}")"
-    run_nix_run "${resolved_flake_ref}#${attr_path}"
+    run_nix_run "${mode}" "${resolved_flake_ref}#${attr_path}"
 }
 
-run_package_wait() {
-    local flake_ref="${1:-}"
-    local attr_path="${2:-}"
-    local resolved_flake_ref
-    local status
+is_flake_installable() {
+    local installable="$1"
+    local flake="${installable%%#*}"
+    local base="${flake%%\?*}"
+    local github='^github:[^/]+/[^/]+(/[^/]+)*$'
+    local https='^git\+https://[^/@]+/[^/]+(/[^/]+)*/?$'
 
-    resolved_flake_ref="$(resolve_flake_ref "${flake_ref}")"
+    [[ ! "${installable}" =~ [[:space:][:cntrl:]] && "${installable}" != *\# &&
+       "${installable}" != *\#*\#* && "${flake}" != *\? &&
+       ( "${base}" =~ ${github} || "${base}" =~ ${https} ) ]]
+}
 
-    set +e
-    run_nix_run "${resolved_flake_ref}#${attr_path}"
-    status=$?
-    set -e
+handle_ref() {
+    local mode="$1"
+    shift
 
-    printf '\n[exit %s] Press Enter to close...' "${status}" >&2
-    read -r _
-    exit "${status}"
+    if [[ "$#" -ne 1 ]] || ! is_flake_installable "$1"; then
+        echo 'Expected one github:owner/repo or git+https://host/repo Flake reference.' >&2
+        return 64
+    fi
+
+    run_nix_run "${mode}" "$1"
 }
 
 usage() {
@@ -179,6 +246,10 @@ usage:
   nix-package-runner.sh [--allow-unfree] print <flakeRef> <attrPath> [fallbackPname]
   nix-package-runner.sh [--allow-unfree] run <flakeRef> <attrPath> [fallbackPname]
   nix-package-runner.sh [--allow-unfree] run-wait <flakeRef> <attrPath> [fallbackPname]
+  nix-package-runner.sh [--allow-unfree] run-ref <installable>
+  nix-package-runner.sh [--allow-unfree] run-ref-wait <installable>
+  nix-package-runner.sh [--allow-unfree] run-ref-logged <installable>
+  nix-package-runner.sh [--allow-unfree] print-run-ref <installable>
 EOF
 }
 
@@ -212,11 +283,11 @@ main() {
         print)
             build_command "$@"
             ;;
-        run)
-            run_package "$@"
+        run|run-wait)
+            run_package "${command}" "$@"
             ;;
-        run-wait)
-            run_package_wait "$@"
+        run-ref|run-ref-wait|run-ref-logged|print-run-ref)
+            handle_ref "${command}" "$@"
             ;;
         *)
             usage >&2
