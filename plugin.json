@@ -3,6 +3,7 @@
   "name": "Nix Package Runner",
   "description": "Search nixpkgs and run packages or Git repository Flakes",
   "version": "0.2.0",
+  "requires_dms": ">=2.0.0",
   "author": "iahc",
   "icon": "package_2",
   "type": "launcher",
