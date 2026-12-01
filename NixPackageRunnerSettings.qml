@@ -3,6 +3,7 @@ import qs.Common
 import qs.Widgets
 import qs.Modules.Plugins
 import qs.Services
+import qs.DCommon.Widgets
 
 PluginSettings {
     id: root
@@ -139,7 +140,7 @@ PluginSettings {
             anchors.verticalCenter: parent.verticalCenter
         }
 
-        DankTextField {
+        DTextField {
             width: 80
             text: root.loadValue("maxResults", "8").toString()
             placeholderText: "8"
@@ -195,7 +196,7 @@ PluginSettings {
                 color: Theme.surfaceVariantText
             }
 
-            DankTextField {
+            DTextField {
                 width: parent.width
                 text: root.loadValue("terminal", "kitty")
                 placeholderText: "kitty"
@@ -213,7 +214,7 @@ PluginSettings {
                 color: Theme.surfaceVariantText
             }
 
-            DankTextField {
+            DTextField {
                 width: parent.width
                 text: root.loadValue("execFlag", "-e")
                 placeholderText: "-e"
@@ -238,7 +239,7 @@ PluginSettings {
         opacity: 0.3
     }
 
-    DankButton {
+    DButton {
         text: "Clear Recent Launches"
         iconName: "delete"
         backgroundColor: Theme.error
